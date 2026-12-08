@@ -19,9 +19,9 @@ macOS 测试构建：`npm run tauri -- build --debug --bundles app`。Windows �
 
 推送 `v*` tag（如 `v0.1.0`）会触发 GitHub Actions 自动构建并发布到 Releases：
 
-- macOS (Apple Silicon)：`光影归档_*_aarch64.dmg`
-- macOS (Intel)：`光影归档_*_x64.dmg`
-- Windows (x64)：`光影归档_*_x64-setup.exe`
+- macOS (Apple Silicon)：`photo_group_*_aarch64.dmg`
+- macOS (Intel)：`photo_group_*_x64.dmg`
+- Windows (x64)：`photo_group_*_x64-setup.exe`
 
 发版前请同步 `src-tauri/tauri.conf.json` 与 `src-tauri/Cargo.toml` 中的版本号。安装包未做代码签名：macOS 首次打开请右键点击应用 →「打开」；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
 

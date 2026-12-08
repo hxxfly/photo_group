@@ -64,14 +64,15 @@ jobs:
         with:
           tagName: ${{ inputs.tag || github.ref_name }}
           releaseName: "光影归档 v__VERSION__"
+          releaseAssetNamePattern: "photo_group_[version]_[arch][setup][ext]"
           releaseBody: |
             由 GitHub Actions 自动构建。
 
             | 平台 | 安装包 |
             | --- | --- |
-            | macOS (Apple Silicon) | `光影归档_*_aarch64.dmg` |
-            | macOS (Intel) | `光影归档_*_x64.dmg` |
-            | Windows (x64) | `光影归档_*_x64-setup.exe` |
+            | macOS (Apple Silicon) | `photo_group_*_aarch64.dmg` |
+            | macOS (Intel) | `photo_group_*_x64.dmg` |
+            | Windows (x64) | `photo_group_*_x64-setup.exe` |
 
             安装包未做代码签名：macOS 首次打开请右键点击应用 →「打开」；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
           releaseDraft: false
