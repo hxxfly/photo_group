@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布 tag（例如 v0.1.0，需与 tauri.conf.json 的 version 一致）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - name: macOS x64
+            platform: macos-latest
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+          - name: Windows x64 (exe)
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: --bundles nsis
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "光影归档 v__VERSION__"
+          releaseBody: |
+            由 GitHub Actions 自动构建。
+
+            | 平台 | 安装包 |
+            | --- | --- |
+            | macOS (Apple Silicon) | `光影归档_*_aarch64.dmg` |
+            | macOS (Intel) | `光影归档_*_x64.dmg` |
+            | Windows (x64) | `光影归档_*_x64-setup.exe` |
+
+            安装包未做代码签名：macOS 首次打开请右键点击应用 →「打开」；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

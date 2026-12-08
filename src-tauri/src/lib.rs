@@ -1,0 +1,385 @@
+use serde::{Serialize, Deserialize};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Photo { pub name: String, pub jpg: Vec<PathBuf>, pub raw: Vec<PathBuf> }
+pub fn scan(dir: &Path) -> io::Result<Vec<Photo>> { scan_with_options(dir, false) }
+pub fn scan_with_options(dir: &Path, recursive: bool) -> io::Result<Vec<Photo>> {
+    let mut groups: BTreeMap<(PathBuf, String), Photo> = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() { if recursive { pending.push(entry.path()); } continue; }
+            if !file_type.is_file() { continue; }
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|s| s.to_str()).map(str::to_ascii_lowercase) else { continue };
+            let is_jpg = matches!(ext.as_str(), "jpg" | "jpeg");
+            let is_raw = matches!(ext.as_str(), "arw" | "cr2" | "cr3" | "nef" | "nrw" | "raf" | "dng" | "rw2" | "orf" | "pef" | "srw");
+            if !is_jpg && !is_raw { continue; }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let key = (folder.clone(), name.to_lowercase());
+            let photo = groups.entry(key).or_insert_with(|| Photo { name: name.into(), jpg: vec![], raw: vec![] });
+            if is_jpg { photo.jpg.push(path); } else { photo.raw.push(path); }
+        }
+    }
+    for photo in groups.values_mut() { photo.jpg.sort(); photo.raw.sort(); }
+    Ok(groups.into_values().collect())
+}
+#[derive(Debug, Deserialize)]
+pub struct CategoryTarget { pub name: String, pub needs_raw: bool }
+fn valid_category_name(name: &str) -> bool {
+    if name.is_empty() || name.trim() != name || name.ends_with('.') || name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c)) { return false; }
+    let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(base.as_str(), "CON"|"PRN"|"AUX"|"NUL") { return false; }
+    if (base.starts_with("COM") || base.starts_with("LPT")) && base.len()==4 && matches!(base.as_bytes()[3], b'1'..=b'9') { return false; }
+    true
+}
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("目标不是普通目录: {}",path.display()))),
+        Err(e) if e.kind()==io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(e) => Err(e),
+    }
+}
+pub fn prepare_targets(root: &Path, targets: &[CategoryTarget]) -> io::Result<Vec<PathBuf>> {
+    if !root.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, "所选总目录不存在")); }
+    let mut names = std::collections::HashSet::new();
+    for target in targets {
+        if !valid_category_name(&target.name) || !names.insert(target.name.to_lowercase()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("分类名称无效或重复: {}",target.name)));
+        }
+    }
+    let mut paths=Vec::with_capacity(targets.len());
+    for target in targets {
+        let directory=root.join(&target.name);ensure_directory(&directory)?;
+        if target.needs_raw { ensure_directory(&directory.join("RAW"))?; }
+        paths.push(directory);
+    }
+    Ok(paths)
+}
+#[derive(Default, Debug, Serialize)]
+pub struct CopyResult { pub copied: usize, pub skipped: usize, pub errors: Vec<String> }
+pub fn preflight(photo: &Photo, target: &Path) -> io::Result<()> {
+    if !target.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, "分类目录不存在")); }
+    if !photo.raw.is_empty() && !target.join("RAW").is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, "缺少 RAW 子目录")); }
+    Ok(())
+}
+pub fn copy_photo(photo: &Photo, target: &Path) -> io::Result<CopyResult> {
+    preflight(photo, target)?;
+    if !target.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, "分类目录不存在")); }
+    let raw_target = target.join("RAW");
+    if !photo.raw.is_empty() && !raw_target.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, "缺少 RAW 子目录")); }
+    let mut result = CopyResult::default();
+    for (src, folder) in photo.jpg.iter().map(|p| (p, target)).chain(photo.raw.iter().map(|p| (p, raw_target.as_path()))) {
+        let Some(name) = src.file_name() else { continue };
+        let dest = folder.join(name);
+        let outcome = (|| -> io::Result<()> {
+            let mut input = fs::File::open(src)?;
+            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+            if let Err(e) = io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+                drop(output); let _ = fs::remove_file(&dest); return Err(e);
+            }
+            Ok(())
+        })();
+        match outcome { Ok(()) => result.copied += 1, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => result.skipped += 1, Err(e) => result.errors.push(format!("{}: {}", src.display(), e)) }
+    }
+    Ok(result)
+}
+#[derive(Default, Debug, Serialize)]
+pub struct MoveResult { pub copied: usize, pub skipped: usize, pub removed: Vec<PathBuf>, pub errors: Vec<String> }
+fn same_file_state(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    if !after.file_type().is_file() || before.len()!=after.len() || before.modified().ok()!=after.modified().ok() { return false; }
+    #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if before.dev()!=after.dev() || before.ino()!=after.ino() { return false; } }
+    true
+}
+fn files_equal(source: &Path, target: &Path) -> io::Result<bool> {
+    use std::io::{BufReader, Read};
+    let mut a=BufReader::new(fs::File::open(source)?);let mut b=BufReader::new(fs::File::open(target)?);
+    let len=a.get_ref().metadata()?.len();if len!=b.get_ref().metadata()?.len(){return Ok(false)}
+    let mut remaining=len;let mut x=vec![0u8;128*1024];let mut y=vec![0u8;128*1024];
+    while remaining>0 {let count=remaining.min(x.len() as u64) as usize;a.read_exact(&mut x[..count])?;b.read_exact(&mut y[..count])?;if x[..count]!=y[..count]{return Ok(false)}remaining-=count as u64;}
+    Ok(true)
+}
+pub fn move_photo(photo: &Photo, targets: &[PathBuf]) -> io::Result<MoveResult> {
+    if targets.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput,"没有目标分类")); }
+    for target in targets { preflight(photo,target)?; }
+    let files:Vec<(&PathBuf,bool)>=photo.jpg.iter().map(|path|(path,false)).chain(photo.raw.iter().map(|path|(path,true))).collect();
+    if files.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput,"照片组中没有文件")); }
+    let mut originals=Vec::with_capacity(files.len());
+    for (path,_) in &files {
+        let metadata=fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {return Err(io::Error::new(io::ErrorKind::InvalidInput,format!("源文件不是普通文件: {}",path.display())))}
+        metadata.modified()?;originals.push(metadata);
+    }
+    let mut result=MoveResult::default();
+    for target in targets {
+        match copy_photo(photo,target) {
+            Ok(copy)=>{result.copied+=copy.copied;result.skipped+=copy.skipped;result.errors.extend(copy.errors);}
+            Err(error)=>result.errors.push(format!("{}: {}",target.display(),error)),
+        }
+    }
+    if result.skipped>0||!result.errors.is_empty(){result.errors.push("存在同名文件或复制失败，本组源文件全部保留".into());return Ok(result)}
+    for ((path,is_raw),before) in files.iter().zip(&originals) {
+        let current=match fs::symlink_metadata(path){Ok(v)=>v,Err(e)=>{result.errors.push(format!("{}: {}",path.display(),e));return Ok(result)}};
+        if !same_file_state(before,&current){result.errors.push(format!("源文件已变化，保留本组源文件: {}",path.display()));return Ok(result)}
+        for target in targets {
+            let destination=if *is_raw {target.join("RAW").join(path.file_name().unwrap())}else{target.join(path.file_name().unwrap())};
+            match files_equal(path,&destination){Ok(true)=>{},Ok(false)=>{result.errors.push(format!("复制校验不一致，保留本组源文件: {}",path.display()));return Ok(result)},Err(e)=>{result.errors.push(format!("复制校验失败，保留本组源文件 {}: {}",path.display(),e));return Ok(result)}}
+        }
+    }
+    for ((path,_),before) in files.iter().zip(&originals) {
+        match fs::symlink_metadata(path) {
+            Ok(current) if same_file_state(before,&current)=>match fs::remove_file(path){Ok(())=>result.removed.push((*path).clone()),Err(e)=>result.errors.push(format!("无法移除源文件 {}: {}",path.display(),e))},
+            Ok(_)=>result.errors.push(format!("源文件已变化，未移除: {}",path.display())),
+            Err(e)=>result.errors.push(format!("无法检查源文件 {}: {}",path.display(),e)),
+        }
+    }
+    Ok(result)
+}
+pub fn thumbnail_preview(path: &Path) -> Result<String, String> {
+    use base64::Engine;
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" { fn create_thumbnail(path: *const std::ffi::c_char, output: *mut *mut u8, length: *mut usize) -> bool; fn free(ptr: *mut std::ffi::c_void); }
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let mut output = std::ptr::null_mut(); let mut length = 0;
+        if !unsafe { create_thumbnail(name.as_ptr(), &mut output, &mut length) } { return Err("无法读取缩略图".into()); }
+        let bytes = unsafe { std::slice::from_raw_parts(output, length).to_vec() };
+        unsafe { free(output.cast()); } bytes
+    };
+    #[cfg(not(target_os = "macos"))]
+    let bytes = {
+        use image::ImageDecoder;
+        let mut decoder = image::ImageReader::open(path).map_err(|e|e.to_string())?.with_guessed_format().map_err(|e|e.to_string())?.into_decoder().map_err(|e|e.to_string())?;
+        let orientation = decoder.orientation().map_err(|e|e.to_string())?;
+        let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e|e.to_string())?;
+        image.apply_orientation(orientation);
+        let image = image.thumbnail(256,256);
+        let mut output = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut output, image::ImageFormat::Jpeg).map_err(|e|e.to_string())?;
+        output.into_inner()
+    };
+    Ok(format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+fn embedded_nef_jpeg(source: &rawler::rawsource::RawSource) -> Option<&[u8]> {
+    use rawler::{formats::tiff::{GenericTiffReader, reader::TiffReader}, tags::ExifTag};
+    let reader = GenericTiffReader::new_with_buffer(source.buf(), 0, 0, None).ok()?;
+    let mut candidates = reader.find_ifds_with_filter(|ifd| ifd.get_new_sub_file_type() == Some(1)
+        && ifd.get_entry(ExifTag::JPEGInterchangeFormat).is_some()
+        && ifd.get_entry(ExifTag::JPEGInterchangeFormatLength).is_some());
+    candidates.sort_by_key(|ifd| ifd.get_entry(ExifTag::JPEGInterchangeFormatLength).map(|entry|entry.force_u32(0)).unwrap_or(0));
+    for ifd in candidates.into_iter().rev() {
+        let offset = ifd.get_entry(ExifTag::JPEGInterchangeFormat)?.force_u32(0) as u64;
+        let length = ifd.get_entry(ExifTag::JPEGInterchangeFormatLength)?.force_u32(0) as u64;
+        if let Ok(jpeg) = source.subview(offset, length) {
+            if jpeg.starts_with(&[0xff, 0xd8, 0xff]) && jpeg.ends_with(&[0xff, 0xd9]) { return Some(jpeg); }
+        }
+    }
+    None
+}
+pub fn raw_preview(path: &Path) -> Result<String, String> {
+    use base64::Engine;
+    use rawler::{rawsource::RawSource, decoders::RawDecodeParams};
+    let source = RawSource::new(path).map_err(|e| e.to_string())?;
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("nef")) {
+        if let Some(jpeg) = embedded_nef_jpeg(&source) {
+            return Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg)));
+        }
+    }
+    let decoder = rawler::get_decoder(&source).map_err(|e| e.to_string())?;
+    let params = RawDecodeParams::default();
+    let image = match decoder.preview_image(&source, &params) {
+        Ok(Some(image)) => image,
+        _ => {
+            let raw = rawler::decode(&source, &params).map_err(|e| e.to_string())?;
+            rawler::imgop::develop::RawDevelop::default().develop_intermediate(&raw)
+                .map_err(|e| e.to_string())?.to_dynamic_image()
+                .ok_or_else(|| "无法生成 RAW 预览".to_string())?
+        }
+    };
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut buffer, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(buffer.into_inner())))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn groups_jpg_and_raw_without_descending() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["旅行.JPG", "旅行.ARW", "旅行.DNG", "only.NEF"] { std::fs::write(dir.path().join(name), b"data").unwrap(); }
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/hidden.jpg"), b"x").unwrap();
+        let groups = scan(dir.path()).unwrap();
+        assert_eq!(groups.len(), 2);
+        let pair = groups.iter().find(|g| g.name == "旅行").unwrap();
+        assert_eq!(pair.jpg.len(), 1);
+        assert_eq!(pair.raw.len(), 2);
+    }
+    #[test]
+    fn copy_skips_existing_and_requires_raw_directory() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.jpg"), b"new").unwrap();
+        std::fs::write(src.path().join("a.arw"), b"raw").unwrap();
+        std::fs::write(dst.path().join("a.jpg"), b"old").unwrap();
+        let group = scan(src.path()).unwrap().remove(0);
+        assert!(copy_photo(&group, dst.path()).is_err());
+        std::fs::create_dir(dst.path().join("RAW")).unwrap();
+        let result = copy_photo(&group, dst.path()).unwrap();
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.copied, 1);
+        assert_eq!(std::fs::read(dst.path().join("a.jpg")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dst.path().join("RAW/a.arw")).unwrap(), b"raw");
+    }
+
+    #[test]
+    fn preflight_checks_all_targets_before_copying() {
+        let src = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.arw"), b"raw").unwrap();
+        let photo = scan(src.path()).unwrap().remove(0);
+        assert!(preflight(&photo, target.path()).is_err());
+        assert!(!target.path().join("a.arw").exists());
+    }
+
+    #[test]
+    fn invalid_raw_reports_preview_error() {
+        let src = tempfile::tempdir().unwrap();
+        let path = src.path().join("bad.arw");
+        std::fs::write(&path, b"not a raw image").unwrap();
+        assert!(raw_preview(&path).is_err());
+    }
+
+    #[test]
+    fn recursive_scan_keeps_same_named_photos_in_different_directories_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/deep")).unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        for file in ["a/same.jpg", "a/same.arw", "b/same.jpg", "a/deep/other.jpg"] {
+            std::fs::write(dir.path().join(file), b"x").unwrap();
+        }
+        assert_eq!(scan_with_options(dir.path(), false).unwrap().len(), 0);
+        let groups = scan_with_options(dir.path(), true).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.iter().filter(|p| p.name == "same").count(), 2);
+        assert!(groups.iter().any(|p| p.name == "same" && p.jpg.len() == 1 && p.raw.len() == 1));
+    }
+
+    #[test]
+    fn raw_preview_uses_embedded_jpeg_without_reencoding() {
+        use image::ImageEncoder;
+        let mut jpeg=Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let mut tiff=vec![b'I',b'I',42,0,8,0,0,0,3,0];
+        fn entry(buf:&mut Vec<u8>,tag:u16,value:u32){buf.extend_from_slice(&tag.to_le_bytes());buf.extend_from_slice(&4u16.to_le_bytes());buf.extend_from_slice(&1u32.to_le_bytes());buf.extend_from_slice(&value.to_le_bytes())}
+        entry(&mut tiff,254,1);entry(&mut tiff,513,50);entry(&mut tiff,514,jpeg.len() as u32);tiff.extend_from_slice(&0u32.to_le_bytes());tiff.extend_from_slice(&jpeg);
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("image.nef");std::fs::write(&path,&tiff).unwrap();
+        use base64::Engine; let result=raw_preview(&path).unwrap();
+        let bytes=base64::engine::general_purpose::STANDARD.decode(result.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        assert_eq!(bytes,jpeg);
+    }
+
+    #[test]
+    fn thumbnail_is_small_jpeg_and_rejects_invalid_input() {
+        use image::ImageEncoder;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("image.jpg");let mut jpg=Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpg).write_image(&vec![120;1200*800*3],1200,800,image::ExtendedColorType::Rgb8).unwrap();
+        std::fs::write(&path,jpg).unwrap();let result=thumbnail_preview(&path).unwrap();
+        use base64::Engine;let bytes=base64::engine::general_purpose::STANDARD.decode(result.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        let image=image::load_from_memory(&bytes).unwrap();assert!(image.width()<=256&&image.height()<=256);
+        std::fs::write(&path,b"bad").unwrap();assert!(thumbnail_preview(&path).is_err());
+    }
+
+    #[test]
+    fn creates_category_and_raw_directories_under_selected_root() {
+        let dir=tempfile::tempdir().unwrap();
+        let targets=prepare_targets(dir.path(), &[CategoryTarget{name:"风景".into(),needs_raw:true},CategoryTarget{name:"人像".into(),needs_raw:false}]).unwrap();
+        assert_eq!(targets,vec![dir.path().join("风景"),dir.path().join("人像")]);
+        assert!(dir.path().join("风景/RAW").is_dir());assert!(!dir.path().join("人像/RAW").exists());
+    }
+    #[test]
+    fn rejects_unsafe_or_duplicate_category_names_before_creating_directories() {
+        let dir=tempfile::tempdir().unwrap();
+        for bad in ["..", "../escape", "CON", "bad:name", "end."] {
+            assert!(prepare_targets(dir.path(), &[CategoryTarget{name:"安全".into(),needs_raw:false},CategoryTarget{name:bad.into(),needs_raw:false}]).is_err());
+            assert!(!dir.path().join("安全").exists());
+        }
+        assert!(prepare_targets(dir.path(), &[CategoryTarget{name:"ABC".into(),needs_raw:false},CategoryTarget{name:"abc".into(),needs_raw:false}]).is_err());
+    }
+
+    #[test]
+    fn named_targets_copy_jpg_and_raw_to_each_selected_category() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("photo.jpg"),b"jpg").unwrap();fs::write(source.path().join("photo.nef"),b"raw").unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);
+        let destinations=prepare_targets(root.path(),&[CategoryTarget{name:"人像".into(),needs_raw:true},CategoryTarget{name:"旅行".into(),needs_raw:true}]).unwrap();
+        for dir in destinations {let result=copy_photo(&photo,&dir).unwrap();assert_eq!(result.copied,2);assert_eq!(fs::read(dir.join("photo.jpg")).unwrap(),b"jpg");assert_eq!(fs::read(dir.join("RAW/photo.nef")).unwrap(),b"raw");}
+        assert!(source.path().join("photo.jpg").exists());assert!(source.path().join("photo.nef").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_as_category_directory() {
+        let root=tempfile::tempdir().unwrap();let elsewhere=tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(),root.path().join("人像")).unwrap();
+        assert!(prepare_targets(root.path(),&[CategoryTarget{name:"人像".into(),needs_raw:true}]).is_err());
+        assert!(!elsewhere.path().join("RAW").exists());
+    }
+
+    #[test]
+    fn move_copies_to_all_categories_before_removing_jpg_and_raw() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("a.jpg"),b"jpg").unwrap();fs::write(source.path().join("a.nef"),b"raw").unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);
+        let destinations=prepare_targets(root.path(),&[CategoryTarget{name:"人像".into(),needs_raw:true},CategoryTarget{name:"风景".into(),needs_raw:true}]).unwrap();
+        let result=move_photo(&photo,&destinations).unwrap();
+        assert_eq!(result.copied,4);assert_eq!(result.removed.len(),2);assert!(result.errors.is_empty());
+        assert!(!source.path().join("a.jpg").exists());assert!(!source.path().join("a.nef").exists());
+        for path in destinations {assert_eq!(fs::read(path.join("a.jpg")).unwrap(),b"jpg");assert_eq!(fs::read(path.join("RAW/a.nef")).unwrap(),b"raw");}
+    }
+    #[test]
+    fn move_keeps_entire_source_group_when_any_destination_has_conflict() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("a.jpg"),b"original").unwrap();fs::write(source.path().join("a.nef"),b"raw").unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);let destinations=prepare_targets(root.path(),&[CategoryTarget{name:"风景".into(),needs_raw:true}]).unwrap();
+        fs::write(destinations[0].join("a.jpg"),b"existing").unwrap();
+        let result=move_photo(&photo,&destinations).unwrap();assert_eq!(result.skipped,1);assert!(result.removed.is_empty());
+        assert_eq!(fs::read(source.path().join("a.jpg")).unwrap(),b"original");assert!(source.path().join("a.nef").exists());
+        assert_eq!(fs::read(destinations[0].join("a.jpg")).unwrap(),b"existing");
+    }
+    #[test]
+    fn move_never_removes_sources_when_a_target_is_invalid() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();fs::write(source.path().join("a.jpg"),b"x").unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);assert!(move_photo(&photo,&[root.path().join("missing")]).is_err());assert!(source.path().join("a.jpg").exists());
+    }
+
+    #[test]
+    fn conflict_in_one_of_multiple_categories_retains_source() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("a.jpg"),b"original").unwrap();let photo=scan(source.path()).unwrap().remove(0);
+        let targets=prepare_targets(root.path(),&[CategoryTarget{name:"一".into(),needs_raw:false},CategoryTarget{name:"二".into(),needs_raw:false}]).unwrap();
+        fs::write(targets[1].join("a.jpg"),b"different").unwrap();
+        let result=move_photo(&photo,&targets).unwrap();assert_eq!(result.copied,1);assert_eq!(result.skipped,1);assert!(result.removed.is_empty());
+        assert_eq!(fs::read(source.path().join("a.jpg")).unwrap(),b"original");assert_eq!(fs::read(targets[0].join("a.jpg")).unwrap(),b"original");
+        assert_eq!(fs::read(targets[1].join("a.jpg")).unwrap(),b"different");
+    }
+    #[test]
+    fn verifies_file_contents_not_only_length() {
+        let dir=tempfile::tempdir().unwrap();let a=dir.path().join("a");let b=dir.path().join("b");
+        fs::write(&a,b"ab").unwrap();fs::write(&b,b"ac").unwrap();assert!(!files_equal(&a,&b).unwrap());
+        fs::write(&b,b"ab").unwrap();assert!(files_equal(&a,&b).unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn move_refuses_a_symlink_as_a_source() {
+        let source=tempfile::tempdir().unwrap();let root=tempfile::tempdir().unwrap();let real=source.path().join("real");fs::write(&real,b"source").unwrap();
+        let link=source.path().join("a.jpg");std::os::unix::fs::symlink(&real,&link).unwrap();
+        let photo=Photo{name:"a".into(),jpg:vec![link.clone()],raw:vec![]};
+        assert!(move_photo(&photo,&[root.path().to_path_buf()]).is_err());assert!(link.exists());assert_eq!(fs::read(real).unwrap(),b"source");
+    }
+
+}
