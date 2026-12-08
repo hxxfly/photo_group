@@ -9,7 +9,9 @@
 //   GITHUB_TOKEN      可选，读取 GitHub Release 用的 token
 //   RELEASE_BODY      可选，直接指定发行版说明
 
+import { randomBytes } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
+import https from "node:https";
 import path from "node:path";
 
 const OWNER = process.env.GITEE_OWNER || "hxxfly";
@@ -114,6 +116,113 @@ async function deleteExistingAssets(release) {
   }
 }
 
+function buildMultipartBody(fields, file) {
+  const boundary = `----photoGroup${randomBytes(12).toString("hex")}`;
+  const parts = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
+          `${value}\r\n`,
+      ),
+    );
+  }
+  parts.push(
+    Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${file.name}"\r\n` +
+        "Content-Type: application/octet-stream\r\n\r\n",
+    ),
+  );
+  parts.push(file.buffer);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+  return { boundary, body: Buffer.concat(parts) };
+}
+
+// 用 node:https 而不是 fetch 上传：内置 fetch（undici）默认 300 秒无响应头就中断，
+// 境外 runner 上传大安装包到 Gitee 时容易超时。这里只在 15 分钟无任何响应时才放弃。
+function postMultipart(urlString, fields, file) {
+  return new Promise((resolve, reject) => {
+    const { boundary, body } = buildMultipartBody(fields, file);
+    const url = new URL(urlString);
+    const req = https.request(
+      {
+        method: "POST",
+        hostname: url.hostname,
+        path: `${url.pathname}${url.search}`,
+        headers: {
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          "Content-Length": body.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let data = text;
+          try {
+            data = text ? JSON.parse(text) : null;
+          } catch {
+            data = text;
+          }
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            data,
+          });
+        });
+      },
+    );
+    req.setTimeout(15 * 60 * 1000, () => {
+      req.destroy(new Error("上传超时：15 分钟内服务器没有响应"));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+async function hasUploadedAsset(release, name) {
+  const listed = await giteeRequest(
+    "GET",
+    `/repos/${OWNER}/${REPO}/releases/${release.id}/attach_files`,
+  );
+  const assets = Array.isArray(listed.data) ? listed.data : [];
+  return assets.some((asset) => asset.name === name);
+}
+
+async function uploadAsset(release, name) {
+  const buffer = await readFile(path.join(ASSET_DIR, name));
+  const url = `${API}/repos/${OWNER}/${REPO}/releases/${release.id}/attach_files`;
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const uploaded = await postMultipart(url, { access_token: TOKEN }, { name, buffer });
+      if (uploaded.ok) return uploaded;
+      const error = new Error(
+        `上传附件失败 ${name}：${uploaded.status} ${JSON.stringify(uploaded.data)}`,
+      );
+      // 4xx 一般是令牌或参数问题，重试没有意义
+      error.noRetry = uploaded.status >= 400 && uploaded.status < 500;
+      throw error;
+    } catch (error) {
+      // 超时可能发生在服务器已经收下文件之后，先确认附件是否已存在再决定是否重试
+      const uploadedDespiteError = await hasUploadedAsset(release, name).catch(() => false);
+      if (uploadedDespiteError) {
+        console.log(`已上传 ${name}（上一次请求实际已成功）`);
+        return { ok: true, status: 200, data: null };
+      }
+      if (error.noRetry || attempt === maxAttempts) throw error;
+      console.warn(
+        `上传 ${name} 第 ${attempt} 次失败：${error.message}，${attempt * 5} 秒后重试...`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, attempt * 5000));
+    }
+  }
+  throw new Error(`上传附件失败 ${name}：多次重试仍未成功`);
+}
+
 async function uploadAssets(release) {
   const entries = await readdir(ASSET_DIR, { withFileTypes: true });
   const files = entries
@@ -124,25 +233,13 @@ async function uploadAssets(release) {
     throw new Error(`在 ${ASSET_DIR} 下没有找到 .dmg / .exe 安装包`);
   }
   for (const name of files) {
-    const filePath = path.join(ASSET_DIR, name);
-    const buffer = await readFile(filePath);
-    const form = new FormData();
-    form.append("access_token", TOKEN);
-    form.append("file", new Blob([buffer]), name);
-    const uploaded = await giteeRequest(
-      "POST",
-      `/repos/${OWNER}/${REPO}/releases/${release.id}/attach_files`,
-      { form },
-    );
-    if (!uploaded.ok) {
-      throw new Error(`上传附件失败 ${name}：${uploaded.status} ${JSON.stringify(uploaded.data)}`);
-    }
+    const uploaded = await uploadAsset(release, name);
     const url =
       uploaded.data?.browser_download_url ||
       uploaded.data?.download_url ||
       uploaded.data?.url ||
-      "";
-    console.log(`已上传 ${name}${url ? ` -> ${url}` : ""}`);
+      `https://gitee.com/${OWNER}/${REPO}/releases/download/${TAG}/${name}`;
+    console.log(`已上传 ${name} -> ${url}`);
   }
   console.log(`完成：Gitee 发行版 ${TAG} 共 ${files.length} 个附件`);
 }
