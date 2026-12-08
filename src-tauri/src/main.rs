@@ -1,3 +1,6 @@
+// Windows 桌面应用不需要附带控制台窗口，调试和正式构建保持一致。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use photo_sorter::{Photo, CopyResult};
 use std::path::Path;
 #[tauri::command]
