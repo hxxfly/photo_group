@@ -26,10 +26,10 @@ async function giteeRequest(method, apiPath, { query = {}, form = null } = {}) {
   const url = new URL(`${API}${apiPath}`);
   for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
   const options = { method };
-  if (method === "GET") {
-    url.searchParams.set("access_token", TOKEN);
-  } else if (form) {
+  if (form) {
     options.body = form;
+  } else {
+    url.searchParams.set("access_token", TOKEN);
   }
   const res = await fetch(url, options);
   const text = await res.text();
@@ -92,10 +92,14 @@ async function createRelease(body) {
 }
 
 async function deleteExistingAssets(release) {
-  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const listed = await giteeRequest(
+    "GET",
+    `/repos/${OWNER}/${REPO}/releases/${release.id}/attach_files`,
+  );
+  const assets = Array.isArray(listed.data) ? listed.data : [];
   for (const asset of assets) {
-    const name = asset.name || asset.file_name || asset.filename;
-    const id = asset.id || asset.attach_file_id;
+    const name = asset.name;
+    const id = asset.id;
     if (!name || !id) continue;
     if (!/\.(dmg|exe)$/i.test(name)) continue;
     const del = await giteeRequest(
