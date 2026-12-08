@@ -17,7 +17,10 @@ macOS 测试构建：`npm run tauri -- build --debug --bundles app`。Windows �
 
 ## 发布
 
-推送 `v*` tag（如 `v0.1.0`）会触发 GitHub Actions 自动构建并发布到 Releases：
+推送 `v*` tag（如 `v0.1.0`）会触发 GitHub Actions 自动构建，三平台安装包会发布到 GitHub Releases，并自动同步代码、tag 和安装包到 Gitee：
+
+- GitHub Releases：https://github.com/hxxfly/photo_group/releases
+- Gitee 发行版：https://gitee.com/hxxfly/photo_group/releases
 
 - macOS (Apple Silicon)：`photo_group_*_aarch64.dmg`
 - macOS (Intel)：`photo_group_*_x64.dmg`
