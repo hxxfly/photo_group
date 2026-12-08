@@ -26,9 +26,39 @@ macOS 测试构建：`npm run tauri -- build --debug --bundles app`。Windows �
 - macOS (Intel)：`photo_group_*_x64.dmg`
 - Windows (x64)：`photo_group_*_x64-setup.exe`
 
-发版前请同步 `src-tauri/tauri.conf.json` 与 `src-tauri/Cargo.toml` 中的版本号。安装包未做代码签名：macOS 首次打开请右键点击应用 →「打开」；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
+发版前请同步 `src-tauri/tauri.conf.json` 与 `src-tauri/Cargo.toml` 中的版本号。安装包未做 Apple 开发者签名与公证（打包时仅做 ad-hoc 签名）：macOS 若提示「已损坏」或「无法验证开发者」，见下文《macOS 提示「已损坏」怎么办》；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
 
 发布用的 GitHub PAT / Gitee 令牌过期后的续期方法见 [docs/credentials.md](docs/credentials.md)。
+
+## macOS 提示「已损坏」怎么办
+
+安装包未做 Apple 开发者签名和公证。从浏览器下载后，macOS Gatekeeper 可能提示：
+
+> 「光影归档.app」已损坏，无法打开。你应该将它移到废纸篓。
+
+这是下载隔离标记和应用签名不完整导致的，不代表安装包真的损坏。按下面步骤修复：
+
+1. 把应用从 DMG 拖入「应用程序」（`/Applications`）。
+2. 打开「终端」，执行：
+
+```sh
+# 移除浏览器下载添加的隔离标记
+xattr -cr "/Applications/光影归档.app"
+
+# 重新做 ad-hoc 签名（修复签名不包含资源导致的「已损坏」）
+codesign --force --deep --sign - "/Applications/光影归档.app"
+
+# 启动应用
+open "/Applications/光影归档.app"
+```
+
+3. 首次启动如果仍提示「无法验证开发者」，在 Finder 里右键应用 →「打开」→ 再点「打开」；或到「系统设置 → 隐私与安全性」点「仍要打开」。
+
+说明：
+
+- 应用不在 `/Applications` 时，把命令里的路径换成实际位置。
+- 这些命令只修改本机的这一个应用副本，不影响其他文件。
+- 新构建的安装包会在打包时自动做 ad-hoc 签名，「已损坏」问题通常不再出现；较早下载的包仍可用上述命令修复。未公证的应用首次打开仍需手动放行。
 
 ## 许可证
 
