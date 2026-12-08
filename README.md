@@ -28,6 +28,8 @@ macOS 测试构建：`npm run tauri -- build --debug --bundles app`。Windows �
 
 发版前请同步 `src-tauri/tauri.conf.json` 与 `src-tauri/Cargo.toml` 中的版本号。安装包未做代码签名：macOS 首次打开请右键点击应用 →「打开」；Windows 如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」。
 
+发布用的 GitHub PAT / Gitee 令牌过期后的续期方法见 [docs/credentials.md](docs/credentials.md)。
+
 ## 许可证
 
 [Unlicense](LICENSE)：公有领域，可自由使用、修改、商用和再分发，不要求署名。本项目不接受 Pull Request。
