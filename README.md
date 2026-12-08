@@ -54,8 +54,22 @@ open "/Applications/光影归档.app"
 
 3. 首次启动如果仍提示「无法验证开发者」，在 Finder 里右键应用 →「打开」→ 再点「打开」；或到「系统设置 → 隐私与安全性」点「仍要打开」。
 
+也可以合并成一条命令：
+
+```sh
+xattr -cr "/Applications/光影归档.app" && codesign --force --deep --sign - "/Applications/光影归档.app" && open "/Applications/光影归档.app"
+```
+
+验证签名是否修复（返回 0 即成功，不再输出错误）：
+
+```sh
+codesign --verify --deep --strict "/Applications/光影归档.app"
+```
+
 说明：
 
+- **顺序很重要**：先 `xattr -cr` 清理隔离标记，再 `codesign` 重新签名；只做其中一步，应用仍可能无法打开。
+- 如果 `codesign` 报 `resource fork, Finder information, or similar detritus not allowed`，重新执行一次 `xattr -cr` 后再试。
 - 应用不在 `/Applications` 时，把命令里的路径换成实际位置。
 - 这些命令只修改本机的这一个应用副本，不影响其他文件。
 - 新构建的安装包会在打包时自动做 ad-hoc 签名，「已损坏」问题通常不再出现；较早下载的包仍可用上述命令修复。未公证的应用首次打开仍需手动放行。
