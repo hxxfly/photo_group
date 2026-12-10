@@ -61,3 +61,9 @@ export function zoomAtPoint(x, y, oldScale, newScale, pointerX, pointerY, vw, vh
   const nextX=anchorX-(anchorX-x)*ratio, nextY=anchorY-(anchorY-y)*ratio;
   return panOffset(nextX,nextY,0,0,newScale,vw,vh,iw,ih);
 }
+export function rotatedGeometry(viewWidth,viewHeight,imageWidth,imageHeight,quarterTurns) {
+  const sideways=((quarterTurns%2)+2)%2===1;
+  return sideways
+    ? {viewImageWidth:imageHeight,viewImageHeight:imageWidth,boxWidth:viewHeight,boxHeight:viewWidth}
+    : {viewImageWidth:imageWidth,viewImageHeight:imageHeight,boxWidth:viewWidth,boxHeight:viewHeight};
+}

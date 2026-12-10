@@ -100,3 +100,9 @@ test('pointer-centered zoom respects image boundaries', async () => {
  assert.deepEqual(zoomAtPoint(0,0,1,2,1000,500,1000,500,4000,2000),{x:-500,y:-250});
  assert.deepEqual(zoomAtPoint(0,0,1,2,1000,0,1000,1000,4000,1000),{x:-500,y:0});
 });
+test('quarter turns swap displayed image and fitting-box dimensions', async () => {
+ const { rotatedGeometry }=await import('../view-math.mjs');
+ assert.deepEqual(rotatedGeometry(1000,600,4000,3000,0),{viewImageWidth:4000,viewImageHeight:3000,boxWidth:1000,boxHeight:600});
+ assert.deepEqual(rotatedGeometry(1000,600,4000,3000,1),{viewImageWidth:3000,viewImageHeight:4000,boxWidth:600,boxHeight:1000});
+ assert.deepEqual(rotatedGeometry(1000,600,4000,3000,2),{viewImageWidth:4000,viewImageHeight:3000,boxWidth:1000,boxHeight:600});
+});

@@ -2,6 +2,17 @@ use serde::{Serialize, Deserialize};
 use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Photo { pub name: String, pub jpg: Vec<PathBuf>, pub raw: Vec<PathBuf> }
+// 扫描识别与解码能力分开：随 rawler 升级自动继承其 RAW 扩展名；补充常见静态相机 RAW 扩展名。
+// 新增格式时同步维护回归测试和 README；被识别只表示可分类/复制，不保证解码或预览。
+const ADDITIONAL_RAW_EXTENSIONS: &[&str] = &[
+    "bay", "bmq", "cap", "cs1", "dc2", "drf", "eip", "gpr", "k25", "kc2", "mdc", "mfw",
+    "ptx", "pxn", "rdc", "rw1", "rwz", "sr2", "srf", "sti",
+];
+fn is_raw_extension(ext: &str) -> bool {
+    // CRM 是 RAW 视频，不作为单张照片导入。
+    rawler::decoders::supported_extensions().iter().any(|format| *format != "CRM" && format.eq_ignore_ascii_case(ext))
+        || ADDITIONAL_RAW_EXTENSIONS.iter().any(|format| format.eq_ignore_ascii_case(ext))
+}
 pub fn scan(dir: &Path) -> io::Result<Vec<Photo>> { scan_with_options(dir, false) }
 pub fn scan_with_options(dir: &Path, recursive: bool) -> io::Result<Vec<Photo>> {
     let mut groups: BTreeMap<(PathBuf, String), Photo> = BTreeMap::new();
@@ -15,7 +26,7 @@ pub fn scan_with_options(dir: &Path, recursive: bool) -> io::Result<Vec<Photo>> 
             let path = entry.path();
             let Some(ext) = path.extension().and_then(|s| s.to_str()).map(str::to_ascii_lowercase) else { continue };
             let is_jpg = matches!(ext.as_str(), "jpg" | "jpeg");
-            let is_raw = matches!(ext.as_str(), "arw" | "cr2" | "cr3" | "nef" | "nrw" | "raf" | "dng" | "rw2" | "orf" | "pef" | "srw");
+            let is_raw = is_raw_extension(&ext);
             if !is_jpg && !is_raw { continue; }
             let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             let key = (folder.clone(), name.to_lowercase());
@@ -140,8 +151,19 @@ pub fn move_photo(photo: &Photo, targets: &[PathBuf]) -> io::Result<MoveResult> 
 }
 pub fn thumbnail_preview(path: &Path) -> Result<String, String> {
     use base64::Engine;
+    let bytes = match system_thumbnail(path) {
+        Ok(bytes) => bytes,
+        Err(system_error) => {
+            let is_raw = path.extension().and_then(|value| value.to_str()).is_some_and(is_raw_extension);
+            if !is_raw { return Err(system_error); }
+            embedded_raw_thumbnail(path).map_err(|error|format!("{system_error}；内嵌预览：{error}"))?
+        }
+    };
+    Ok(format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+fn system_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "macos")]
-    let bytes = {
+    {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         unsafe extern "C" { fn create_thumbnail(path: *const std::ffi::c_char, output: *mut *mut u8, length: *mut usize) -> bool; fn free(ptr: *mut std::ffi::c_void); }
@@ -149,10 +171,10 @@ pub fn thumbnail_preview(path: &Path) -> Result<String, String> {
         let mut output = std::ptr::null_mut(); let mut length = 0;
         if !unsafe { create_thumbnail(name.as_ptr(), &mut output, &mut length) } { return Err("无法读取缩略图".into()); }
         let bytes = unsafe { std::slice::from_raw_parts(output, length).to_vec() };
-        unsafe { free(output.cast()); } bytes
-    };
+        unsafe { free(output.cast()); } Ok(bytes)
+    }
     #[cfg(not(target_os = "macos"))]
-    let bytes = {
+    {
         use image::ImageDecoder;
         let mut decoder = image::ImageReader::open(path).map_err(|e|e.to_string())?.with_guessed_format().map_err(|e|e.to_string())?.into_decoder().map_err(|e|e.to_string())?;
         let orientation = decoder.orientation().map_err(|e|e.to_string())?;
@@ -161,9 +183,27 @@ pub fn thumbnail_preview(path: &Path) -> Result<String, String> {
         let image = image.thumbnail(256,256);
         let mut output = std::io::Cursor::new(Vec::new());
         image.write_to(&mut output, image::ImageFormat::Jpeg).map_err(|e|e.to_string())?;
-        output.into_inner()
-    };
-    Ok(format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes)))
+        Ok(output.into_inner())
+    }
+}
+// 只利用已内嵌的预览；没有预览时不对整张 RAW 做高开销解码。
+fn embedded_raw_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    use image::ImageDecoder;
+    let source=rawler::rawsource::RawSource::new(path).map_err(|error|error.to_string())?;
+    let root_orientation=raw_orientation(&source);
+    let embedded=if path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("nef")) {
+        embedded_nef_jpeg(&source).map(|jpeg|(jpeg.to_vec(),root_orientation))
+    }else{None}.or_else(||root_tiff_preview(&source));
+    let (jpeg,orientation)=embedded.ok_or_else(||"未找到可读取的内嵌预览".to_string())?;
+    let jpeg=jpeg_with_orientation(&jpeg,orientation).unwrap_or(jpeg);
+    let mut decoder=image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).map_err(|error|error.to_string())?;
+    let orientation=decoder.orientation().map_err(|error|error.to_string())?;
+    let mut image=image::DynamicImage::from_decoder(decoder).map_err(|error|error.to_string())?;
+    image.apply_orientation(orientation);
+    let image=if image.width()>256||image.height()>256 {image.thumbnail(256,256)} else {image};
+    let mut output=std::io::Cursor::new(Vec::new());
+    image.write_to(&mut output,image::ImageFormat::Jpeg).map_err(|error|error.to_string())?;
+    Ok(output.into_inner())
 }
 fn embedded_nef_jpeg(source: &rawler::rawsource::RawSource) -> Option<&[u8]> {
     use rawler::{formats::tiff::{GenericTiffReader, reader::TiffReader}, tags::ExifTag};
@@ -181,17 +221,83 @@ fn embedded_nef_jpeg(source: &rawler::rawsource::RawSource) -> Option<&[u8]> {
     }
     None
 }
+// TIFF 预览中常见的方向标签可复用到 JPEG，不修改源 RAW 文件。
+fn jpeg_with_orientation(jpeg: &[u8], orientation: Option<u8>) -> Option<Vec<u8>> {
+    let orientation=match orientation {Some(value @ 1..=8)=>value,_=>return Some(jpeg.to_vec())};
+    if !jpeg.starts_with(&[0xff,0xd8]) { return None; }
+    let mut result=vec![0xff,0xd8,0xff,0xe1,0x00,0x22];
+    result.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+    result.extend_from_slice(&[orientation,0,0,0,0,0,0,0]);
+    let mut pos=2;
+    while pos<jpeg.len(){
+        let start=pos;if jpeg[pos]!=0xff{return None}
+        while pos<jpeg.len()&&jpeg[pos]==0xff{pos+=1}
+        if pos>=jpeg.len(){return None}let marker=jpeg[pos];pos+=1;
+        if marker==0xda||marker==0xd9{result.extend_from_slice(&jpeg[start..]);return Some(result)}
+        if marker==0x01||(0xd0..=0xd7).contains(&marker){result.extend_from_slice(&jpeg[start..pos]);continue}
+        if pos+2>jpeg.len(){return None}let size=u16::from_be_bytes([jpeg[pos],jpeg[pos+1]]) as usize;
+        if size<2||pos.checked_add(size)? > jpeg.len(){return None}let end=pos+size;
+        if !(marker==0xe1&&jpeg[pos+2..end].starts_with(b"Exif\0\0")){result.extend_from_slice(&jpeg[start..end]);}
+        pos=end;
+    }
+    None
+}
+fn root_tiff_preview(source: &rawler::rawsource::RawSource) -> Option<(Vec<u8>,Option<u8>)> {
+    use rawler::{formats::tiff::{GenericTiffReader, reader::TiffReader},tags::{ExifTag,TiffCommonTag}};
+    let bytes=source.buf();
+    if !(bytes.starts_with(b"II*\0")||bytes.starts_with(b"MM\0*")){return None}
+    let reader=GenericTiffReader::new_with_buffer(bytes,0,0,None).ok()?;
+    let root=reader.root_ifd();let get=|tag|root.get_entry(tag).filter(|entry|entry.count()>0).map(|entry|entry.force_u32(0));
+    let orientation=get(TiffCommonTag::Orientation).and_then(|value|u8::try_from(value).ok()).filter(|value|(1..=8).contains(value));
+    if !root.contains_singlestrip_image() || !root.get_entry(TiffCommonTag::StripByteCounts).is_some_and(|entry|entry.count()==1){return None}
+    let width=get(TiffCommonTag::ImageWidth)?;let height=get(TiffCommonTag::ImageLength)?;
+    if width==0||height==0{return None}
+    let compression=get(TiffCommonTag::Compression)?;
+    let strip=root.singlestrip_data_rawsource(source).ok()?;
+    if (compression==6||compression==7)&&strip.starts_with(&[0xff,0xd8,0xff]) {
+        // 不把压缩的 CFA 传感器数据误判成 RGB 预览。
+        if get(TiffCommonTag::SamplesPerPixel)!=Some(3) || !matches!(get(TiffCommonTag::PhotometricInt),Some(2)|Some(6)) || get(TiffCommonTag::BitsPerSample)!=Some(8){return None}
+        use image::ImageDecoder;
+        let decoder=image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(strip)).ok()?;
+        let (w,h)=decoder.dimensions();if w==0||h==0{return None}
+        return Some((strip.to_vec(),orientation));
+    }
+    if compression!=1||get(TiffCommonTag::SamplesPerPixel)!=Some(3)||get(TiffCommonTag::PhotometricInt)!=Some(2){return None}
+    let bits=root.get_entry(TiffCommonTag::BitsPerSample)?;
+    if bits.count()==0||(0..bits.count()).any(|index|bits.force_u32(index as usize)!=8){return None}
+    if root.get_entry(ExifTag::PlanarConfiguration).is_some_and(|entry|entry.force_u32(0)!=1){return None}
+    let pixels=(width as usize).checked_mul(height as usize)?;
+    if pixels>16_000_000||pixels.checked_mul(3)?!=strip.len(){return None}
+    use image::ImageEncoder;
+    let mut jpeg=Vec::new();image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg,85)
+        .write_image(strip,width,height,image::ExtendedColorType::Rgb8).ok()?;
+    Some((jpeg,orientation))
+}
+fn raw_orientation(source: &rawler::rawsource::RawSource) -> Option<u8> {
+    use rawler::{formats::tiff::{GenericTiffReader,reader::TiffReader},tags::TiffCommonTag};
+    let bytes=source.buf();if !(bytes.starts_with(b"II*\0")||bytes.starts_with(b"MM\0*")){return None}
+    let tiff=GenericTiffReader::new_with_buffer(bytes,0,0,None).ok()?;
+    let value=tiff.root_ifd().get_entry(TiffCommonTag::Orientation)?.force_u32(0);
+    u8::try_from(value).ok().filter(|value|(1..=8).contains(value))
+}
 pub fn raw_preview(path: &Path) -> Result<String, String> {
     use base64::Engine;
     use rawler::{rawsource::RawSource, decoders::RawDecodeParams};
     let source = RawSource::new(path).map_err(|e| e.to_string())?;
+    let orientation=raw_orientation(&source);
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("nef")) {
         if let Some(jpeg) = embedded_nef_jpeg(&source) {
-            return Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg)));
+            let data=jpeg_with_orientation(jpeg,orientation).unwrap_or_else(||jpeg.to_vec());
+            return Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(data)));
         }
+    }
+    if let Some((jpeg,orientation))=root_tiff_preview(&source) {
+        let data=jpeg_with_orientation(&jpeg,orientation).unwrap_or(jpeg);
+        return Ok(format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(data)));
     }
     let decoder = rawler::get_decoder(&source).map_err(|e| e.to_string())?;
     let params = RawDecodeParams::default();
+    let orientation=orientation.or_else(||decoder.raw_metadata(&source,&params).ok().and_then(|meta|meta.exif.orientation).and_then(|value|u8::try_from(value).ok()).filter(|value|(1..=8).contains(value)));
     let image = match decoder.preview_image(&source, &params) {
         Ok(Some(image)) => image,
         _ => {
@@ -203,8 +309,10 @@ pub fn raw_preview(path: &Path) -> Result<String, String> {
     };
     let mut buffer = std::io::Cursor::new(Vec::new());
     image.write_to(&mut buffer, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
-    Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(buffer.into_inner())))
+    let jpeg=buffer.into_inner();let data=jpeg_with_orientation(&jpeg,orientation).unwrap_or(jpeg);
+    Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +488,116 @@ mod tests {
         let link=source.path().join("a.jpg");std::os::unix::fs::symlink(&real,&link).unwrap();
         let photo=Photo{name:"a".into(),jpg:vec![link.clone()],raw:vec![]};
         assert!(move_photo(&photo,&[root.path().to_path_buf()]).is_err());assert!(link.exists());assert_eq!(fs::read(real).unwrap(),b"source");
+    }
+
+    #[test]
+    fn scans_phase_one_hasselblad_and_other_raw_files_without_decoding_them() {
+        let source=tempfile::tempdir().unwrap();
+        for name in ["phase.JPG","phase.IIQ","hasselblad.3FR","legacy.CRW","leica.RWL","sony.SR2","gopro.GPR","other.txt"] { fs::write(source.path().join(name),b"not a real image").unwrap(); }
+        let groups=scan(source.path()).unwrap();assert_eq!(groups.len(),6);
+        let phase=groups.iter().find(|photo|photo.name=="phase").unwrap();assert_eq!(phase.jpg.len(),1);assert_eq!(phase.raw.len(),1);assert!(phase.raw[0].ends_with("phase.IIQ"));
+        assert!(groups.iter().any(|photo|photo.raw.iter().any(|path|path.ends_with("hasselblad.3FR"))));
+    }
+    #[test]
+    fn unpreviewable_raw_can_still_be_copied_with_its_original_name() {
+        let source=tempfile::tempdir().unwrap();let target=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("camera.IIQ"),b"fake raw").unwrap();fs::create_dir(target.path().join("RAW")).unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);assert!(raw_preview(&photo.raw[0]).is_err());
+        let result=copy_photo(&photo,target.path()).unwrap();assert_eq!(result.copied,1);assert_eq!(fs::read(target.path().join("RAW/camera.IIQ")).unwrap(),b"fake raw");
+    }
+
+    #[test]
+    fn recognizes_all_rawler_still_extensions_and_excludes_raw_video() {
+        for ext in rawler::decoders::supported_extensions() {
+            if *ext != "CRM" { assert!(is_raw_extension(ext), "missing {ext}");assert!(is_raw_extension(&ext.to_ascii_lowercase()), "missing lowercase {ext}"); }
+        }
+        for ext in ADDITIONAL_RAW_EXTENSIONS { assert!(is_raw_extension(ext)); }
+        assert!(!is_raw_extension("CRM"));assert!(!is_raw_extension("TXT"));
+    }
+
+    #[test]
+    fn unpreviewable_raw_can_be_moved_after_verified_copy() {
+        let source=tempfile::tempdir().unwrap();let target=tempfile::tempdir().unwrap();
+        fs::write(source.path().join("camera.3FR"),b"not decodable").unwrap();fs::create_dir(target.path().join("RAW")).unwrap();
+        let photo=scan(source.path()).unwrap().remove(0);assert!(raw_preview(&photo.raw[0]).is_err());
+        let result=move_photo(&photo,&[target.path().to_path_buf()]).unwrap();assert_eq!(result.removed.len(),1);
+        assert_eq!(fs::read(target.path().join("RAW/camera.3FR")).unwrap(),b"not decodable");assert!(!source.path().join("camera.3FR").exists());
+    }
+    #[test]
+    fn documented_raw_extension_count_matches_locked_decoder_version() {
+        let mut formats=std::collections::BTreeSet::new();
+        for ext in rawler::decoders::supported_extensions(){if *ext!="CRM"{formats.insert(ext.to_ascii_lowercase());}}
+        for ext in ADDITIONAL_RAW_EXTENSIONS{formats.insert(ext.to_string());}
+        assert_eq!(formats.len(),48,"更新 rawler 格式后请同步维护 README");
+    }
+
+    fn synthetic_tiff(tags: &[(u16,u32)], payload: &[u8]) -> Vec<u8> {
+        let mut bytes=vec![b'I',b'I',42,0,8,0,0,0];bytes.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for (tag,value) in tags { bytes.extend_from_slice(&tag.to_le_bytes());bytes.extend_from_slice(&4u16.to_le_bytes());bytes.extend_from_slice(&1u32.to_le_bytes());bytes.extend_from_slice(&value.to_le_bytes()); }
+        bytes.extend_from_slice(&0u32.to_le_bytes());bytes.extend_from_slice(payload);bytes
+    }
+    #[test]
+    fn raw_preview_extracts_3fr_jpeg_and_preserves_orientation() {
+        use image::{ImageDecoder,ImageEncoder};use base64::Engine;
+        let mut jpeg=Vec::new();image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[255,0,0,0,255,0],2,1,image::ExtendedColorType::Rgb8).unwrap();
+        let tags=[(256,2),(257,1),(258,8),(259,7),(262,6),(273,0),(274,8),(277,3),(279,jpeg.len() as u32)];let mut tags=tags;tags[5].1=(8+2+tags.len()*12+4) as u32;
+        let file=tempfile::tempdir().unwrap();let path=file.path().join("portrait.3fr");fs::write(&path,synthetic_tiff(&tags,&jpeg)).unwrap();
+        let result=raw_preview(&path).unwrap();let bytes=base64::engine::general_purpose::STANDARD.decode(result.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        let mut decoder=image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).unwrap();assert_eq!(decoder.orientation().unwrap().to_exif(),8);
+    }
+    #[test]
+    fn raw_preview_extracts_uncompressed_iiq_rgb_thumbnail() {
+        use base64::Engine;
+        let rgb=vec![128u8;2*3*3];let tags=[(256,2),(257,3),(258,8),(259,1),(262,2),(273,0),(277,3),(279,rgb.len() as u32),(284,1)];let mut tags=tags;tags[5].1=(8+2+tags.len()*12+4) as u32;
+        let file=tempfile::tempdir().unwrap();let path=file.path().join("photo.iiq");fs::write(&path,synthetic_tiff(&tags,&rgb)).unwrap();
+        let result=raw_preview(&path).unwrap();let bytes=base64::engine::general_purpose::STANDARD.decode(result.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        let image=image::load_from_memory(&bytes).unwrap();assert_eq!((image.width(),image.height()),(2,3));
+    }
+
+    #[test]
+    fn cfa_sensor_data_is_not_mistaken_for_a_color_jpeg_preview() {
+        use image::ImageEncoder;
+        let mut jpeg=Vec::new();image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[127,127,127],1,1,image::ExtendedColorType::Rgb8).unwrap();
+        let mut tags=[(256,1),(257,1),(258,16),(259,7),(262,32803),(273,0),(277,1),(279,jpeg.len() as u32)];tags[5].1=(8+2+tags.len()*12+4) as u32;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("sensor.dng");fs::write(&path,synthetic_tiff(&tags,&jpeg)).unwrap();
+        let source=rawler::rawsource::RawSource::new(&path).unwrap();assert!(root_tiff_preview(&source).is_none());
+    }
+
+    #[test]
+    fn jpeg_preview_orientation_supports_all_exif_values_and_replaces_old_orientation() {
+        use image::{ImageDecoder,ImageEncoder};
+        let mut jpeg=Vec::new();image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[255,0,0,0,255,0],2,1,image::ExtendedColorType::Rgb8).unwrap();
+        for value in 1..=8 {
+            let encoded=jpeg_with_orientation(&jpeg,Some(value)).unwrap();
+            let mut decoder=image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&encoded)).unwrap();assert_eq!(decoder.orientation().unwrap().to_exif(),value);
+            let updated=jpeg_with_orientation(&encoded,Some(8)).unwrap();
+            let mut decoder=image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&updated)).unwrap();assert_eq!(decoder.orientation().unwrap().to_exif(),8);
+        }
+        assert!(jpeg_with_orientation(&[0xff,0xd8,0xff,0xe1,0x00],Some(6)).is_none());
+    }
+
+    #[test]
+    fn iiq_embedded_rgb_preview_also_produces_a_thumbnail() {
+        use base64::Engine;
+        let rgb=vec![128u8;2*3*3];let mut tags=[(256,2),(257,3),(258,8),(259,1),(262,2),(273,0),(277,3),(279,rgb.len() as u32),(284,1)];tags[5].1=(8+2+tags.len()*12+4) as u32;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("photo.iiq");fs::write(&path,synthetic_tiff(&tags,&rgb)).unwrap();
+        let data=thumbnail_preview(&path).unwrap();let bytes=base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        let img=image::load_from_memory(&bytes).unwrap();assert_eq!((img.width(),img.height()),(2,3));
+    }
+    #[test]
+    fn embedded_raw_thumbnail_applies_exif_orientation() {
+        use image::ImageEncoder;
+        let mut jpeg=Vec::new();image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[255,0,0,0,255,0],2,1,image::ExtendedColorType::Rgb8).unwrap();
+        let mut tags=[(256,2),(257,1),(258,8),(259,7),(262,6),(273,0),(274,8),(277,3),(279,jpeg.len() as u32)];tags[5].1=(8+2+tags.len()*12+4) as u32;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("portrait.3fr");fs::write(&path,synthetic_tiff(&tags,&jpeg)).unwrap();
+        let data=embedded_raw_thumbnail(&path).unwrap();let img=image::load_from_memory(&data).unwrap();assert_eq!((img.width(),img.height()),(1,2));
+    }
+
+    #[test]
+    fn raw_without_embedded_preview_reports_thumbnail_failure_without_full_decode() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("empty.iiq");
+        fs::write(&path,synthetic_tiff(&[],&[])).unwrap();
+        assert!(embedded_raw_thumbnail(&path).is_err());
     }
 
 }
