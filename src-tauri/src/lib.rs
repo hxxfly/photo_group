@@ -14,12 +14,27 @@ fn is_raw_extension(ext: &str) -> bool {
         || ADDITIONAL_RAW_EXTENSIONS.iter().any(|format| format.eq_ignore_ascii_case(ext))
 }
 pub fn scan(dir: &Path) -> io::Result<Vec<Photo>> { scan_with_options(dir, false) }
+fn is_hidden_entry(entry: &fs::DirEntry) -> io::Result<bool> {
+    if entry.file_name().to_string_lossy().starts_with('.') { return Ok(true); }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if entry.metadata()?.file_attributes() & 0x2 != 0 { return Ok(true); }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if entry.metadata()?.st_flags() & 0x8000 != 0 { return Ok(true); }
+    }
+    Ok(false)
+}
 pub fn scan_with_options(dir: &Path, recursive: bool) -> io::Result<Vec<Photo>> {
     let mut groups: BTreeMap<(PathBuf, String), Photo> = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(folder) = pending.pop() {
         for entry in fs::read_dir(&folder)? {
             let entry = entry?;
+            if is_hidden_entry(&entry)? { continue; }
             let file_type = entry.file_type()?;
             if file_type.is_dir() { if recursive { pending.push(entry.path()); } continue; }
             if !file_type.is_file() { continue; }
@@ -316,6 +331,22 @@ pub fn raw_preview(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_skips_hidden_entries_even_when_recursive() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        fs::create_dir_all(dir.path().join("visible")).unwrap();
+        for name in ["photo.NEF", "photo.jpg", "._photo.NEF", ".secret.jpg", ".hidden/nested.NEF", "visible/nested.jpg", "visible/._nested.jpg"] {
+            fs::write(dir.path().join(name), b"data").unwrap();
+        }
+        for recursive in [false, true] {
+            let photos = scan_with_options(dir.path(), recursive).unwrap();
+            assert_eq!(photos.len(), if recursive { 2 } else { 1 });
+            let photo = photos.iter().find(|photo| photo.name == "photo").unwrap();
+            assert_eq!((photo.jpg.len(), photo.raw.len()), (1, 1));
+            assert!(photos.iter().all(|photo| !photo.name.starts_with('.')));
+        }
+    }
     #[test]
     fn groups_jpg_and_raw_without_descending() {
         let dir = tempfile::tempdir().unwrap();
